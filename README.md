@@ -13,6 +13,8 @@ The recording is saved as `video/<Company Name>.webm`, and the zoom events as `v
 
 The video service (upload, storage, zoom post-processing in Docker) is in [BrowserTesterTaskServerDocker](https://github.com/Vu1ture1/BrowserTesterTaskServerDocker).
 
+The repository also contains [magento_cart_agent.py](#ai-cart-agent-magento_cart_agentpy), an AI browser agent that adds a product to a shop's cart and captures the checkout form (Internship Task 4).
+
 ## Requirements
 
 - Python 3.9 or newer (tested on 3.9.13 and 3.14.7)
@@ -122,6 +124,132 @@ URL;Company Name;Language;Country;Postcode;City;Street;HouseNo
 ```
 
 `URL` is the page to open, `City` is used in the search query and `Company Name` becomes the video file name. The other columns are passed to the function as required by its signature but are not used by the sample scenario.
+
+## AI cart agent (magento_cart_agent.py)
+
+For every URL in `urls.txt`, an LLM agent drives a real browser. On each site the agent:
+1. finds out what kind of shop and page it landed on;
+2. closes cookie banners;
+3. adds a product to the cart and verifies it;
+4. goes to the checkout's delivery-address form.
+
+The script then checks the cart itself and saves a screenshot of the form. Nothing in the code depends on the site's layout; the agent decides every click.
+
+### Setup
+
+Python **3.11+** is required (browser-use 1.0). The project `.venv` must be created with 3.11 or newer.
+
+```bash
+pip install -r requirements.txt          # browser-use==1.0.6, playwright, python-dotenv
+python -m playwright install chromium    # or use the installed Chrome/Edge with --channel chrome|msedge
+copy .env.example .env                   # then put the DeepSeek key into .env (macOS/Linux: cp)
+```
+
+`.env` holds `DEEPSEEK_API_KEY=...`. It is listed in `.gitignore`, so it is never committed.
+
+### Run
+
+```bash
+python magento_cart_agent.py --urls urls.txt
+python magento_cart_agent.py --preflight-only          # Cloudflare / platform check only, no agent, no tokens
+python magento_cart_agent.py --stop-on-success         # stop after the first verified cart
+python magento_cart_agent.py --channel msedge --headless
+```
+
+`urls.txt` has one URL per line. A bare domain gets `https://`; blank lines and `#` comments are skipped.
+
+### How it works
+
+```
+urls.txt ──► for each URL:
+  1. Launcher     Playwright launch_persistent_context(temp profile, --remote-debugging-port, --remote-allow-origins=*)
+                  + stealth init script, optional proxy / user agent / cookies; waits for /json/version
+  2. Preflight    open the URL, record Cloudflare markers (challenge title/elements, 403 from Cloudflare,
+                  __cf_bm cookie) and platform markers (Magento, Shopify, Shopware, WooCommerce, JTL).
+                  A Cloudflare challenge → status blocked_cloudflare, the agent is not started (no tokens spent)
+  3. Agent        Browser-Use Browser(cdp_url=..., keep_alive=True) on the SAME browser,
+                  Agent(task, llm='deepseek:deepseek-flash', tools=[verify_magento_cart]):
+                  inspect → close overlays → add a product → verify with the tool → checkout form (not filled)
+  4. Ground truth the script reads mage-cache-storage itself (never trusts the agent's verdict)
+  5. Screenshot   the page whose URL contains checkout/onepage/kasse/cassa → checkout_screenshots/NN_domain.png
+  6. results.json one record per URL, rewritten after every URL
+```
+
+**Two drivers, one browser.** Playwright starts Chromium with one persistent context and opens a CDP port. Browser-Use attaches to that port, so cookies and `localStorage` are shared between Playwright's pages and the agent's tabs.
+
+**`verify_magento_cart`**
+- In Browser-Use 1.0 a custom tool only gets the arguments the model passes; it has no page handle. The tool therefore connects to the browser on its own with `connect_over_cdp` and evaluates `localStorage['mage-cache-storage'].cart` there. Closing that connection only disconnects; the shared browser stays open.
+- It returns `{"in_cart", "summary_count", "items_count", "items", "subtotal", "mage_cache_storage"}`. `in_cart` is true when `summary_count > 0` or there are items.
+- Only pages on the current site's host (including `www.` and subdomains) are read. Otherwise a cart left in a tab of the previous shop would leak into this result.
+- On shops that are not Magento there is no `mage-cache-storage`, and the tool honestly says so.
+
+**LLM.**
+- **Model string.** The default is the Pydantic AI model string `deepseek:deepseek-flash`. Its DeepSeek provider turns thinking mode off when a forced tool choice is needed. A generic OpenAI client pointed at DeepSeek's base URL would fail with `400 Thinking mode does not support this tool_choice`.
+- **Other providers.** `--llm openai|anthropic|google` together with `--model` uses another provider.
+- **API key.** `.env` is loaded before the arguments are parsed (`--env-file` is read first), so environment-variable defaults see it.
+
+**The agent's task** is in `TASK` in the script. It lists the five steps from the assignment:
+1. detect the platform, Cloudflare and the page type;
+2. close every overlay, preferring "Alle akzeptieren";
+3. add a product, selecting required options;
+4. call `verify_magento_cart` as a tool, not as Python code;
+5. open the checkout and stop on the delivery form without filling it.
+
+The agent returns a structured report: platform, page type, product, whether it verified the cart and reached the checkout form, the checkout URL and notes. The built-in Browser-Use "judge" is switched off (`judge=False`): it would cost one more LLM request per URL, and the script checks the result itself anyway.
+
+**Telemetry.** browser-use sends anonymized telemetry, including the visited URLs, by default. The script sets `ANONYMIZED_TELEMETRY=false` unless you set it yourself.
+
+### Result statuses
+
+| `status` | Meaning |
+|---|---|
+| `checkout_captured` | The cart is verified by the script, and the checkout form is screenshotted |
+| `in_cart_no_checkout` | The cart is verified, but no checkout page was reached |
+| `not_added` | A Magento shop, but the cart is empty after the run |
+| `not_magento` | Another platform (Shopify, ...): there is no `mage-cache-storage`, which is a platform mismatch, not a failed add |
+| `blocked_cloudflare` | A Cloudflare challenge was detected; the markers are recorded and the agent is not started |
+| `unreachable` / `error` | The site could not be loaded / the agent run failed |
+
+Each record contains:
+- `url`, `final_url`, `status`;
+- `platform` with `platform_markers`;
+- `cloudflare` with `cloudflare_markers`;
+- `agent_success`, `agent_report`, `final_result`, `error`;
+- `cart` (the script's own read), `screenshot`, `checkout_url`;
+- `steps`, `usage` (tokens), `cost_usd`, `duration_s`.
+
+Results of a run on the six test shops (about 5 minutes and $0.02 in total; DeepSeek caches the repeated prompt):
+
+| URL | Status | Platform | Steps | Cost |
+|---|---|---|---|---|
+| rupp-onlineshop.de | `checkout_captured` | magento | 14 | $0.0045 |
+| samenfest.de | `checkout_captured` | magento | 14 | $0.0033 |
+| schmuckshopping.de | `checkout_captured` | magento | 17 | $0.0042 |
+| senso-care.de | `checkout_captured` | magento | 16 | $0.0040 |
+| schoen-und-wieder.de | `not_magento` | shopify | 13 | $0.0037 |
+| semilac.de | `blocked_cloudflare` (HTTP 403, title "Nur einen Moment…") | — | 0 | $0 |
+
+### Options
+
+Each option can also be set in the environment or `.env` as `MAGENTO_<OPTION>`, for example `MAGENTO_CHANNEL=chrome`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--urls` | `urls.txt` | Input file |
+| `--llm` | `auto` | `auto` (the first key found, DeepSeek first) / `deepseek` / `openai` / `anthropic` / `google` |
+| `--model` | `deepseek-flash` | Model name (required for providers other than DeepSeek) |
+| `--api-key` | env | LLM key; default `<PROVIDER>_API_KEY` |
+| `--cdp-port` | free port | CDP port of the launched browser |
+| `--profile-dir` | temp dir | Persistent profile; a temp profile is deleted at the end |
+| `--channel`, `--executable-path` | — | Use the installed Chrome / Edge instead of Playwright's Chromium |
+| `--headless` | off | Headless mode (more likely to be detected as a bot) |
+| `--proxy` | — | `scheme://[user:pass@]host[:port]` |
+| `--user-agent`, `--cookies`, `--stealth-js`, `--no-stealth` | — | User agent, a cookies JSON file (a list or a storage-state file), your own init script, or no stealth |
+| `--max-steps`, `--timeout` | `40`, `600` | Limits of one agent run (model requests, seconds) |
+| `--stop-on-success` | off | Stop after the first verified cart |
+| `--screenshot-dir`, `--output` | `checkout_screenshots/`, `results.json` | Output locations |
+| `--preflight-only` | off | Only the Cloudflare / platform check, no LLM |
+| `--env-file` | `.env` | Dotenv file loaded before everything else |
 
 ## Upload client
 

@@ -1,2 +1,4 @@
 playwright>=1.40
 requests>=2.25
+browser-use==1.0.6; python_version >= "3.11"
+python-dotenv>=1.0
